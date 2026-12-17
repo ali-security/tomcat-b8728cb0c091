@@ -703,6 +703,42 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
 
 
     @Test
+    public void testInvalidRequestTarget() {
+
+        String[] request = new String[1];
+        request[0] =
+                "GET /te{st HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse400());
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
+    public void testInvalidHttpProtocol() {
+
+        String[] request = new String[1];
+        request[0] =
+                "GET /test HTTP/1.1x" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse400());
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
     public void testInvalidHeaderValueIgnored() {
         // Invalid values for other headers are ignored rather than rejected
         Bug51557Client client = new Bug51557Client("X-Bug51557Invalid",
