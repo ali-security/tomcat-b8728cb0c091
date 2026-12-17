@@ -20,7 +20,9 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 import javax.servlet.http.HttpServletResponse;
 
@@ -48,6 +50,19 @@ public class TestCGIServlet extends TomcatBaseTest {
     private static final String CGI_SCRIPT_CONTENT = "Content-Type: text/plain\r\n\r\nCGI-OK";
 
     private static final String CGI_PREFIX = "WEB-INF/cgi";
+
+    private static final String ARGS_MARKER = "CGI-ARGS";
+
+    private static final String ARGS_SCRIPT =
+            "echo \"Content-Type: text/plain\"" + "\n" +
+            "echo \"\"" + "\n" +
+            "echo \"" + ARGS_MARKER + "\"" + "\n" +
+            "echo \"ARGC=[$#]\"" + "\n" +
+            "echo \"ARG1=[$1]\"" + "\n" +
+            "echo \"ARG2=[$2]\"" + "\n";
+
+    /* The default cmdLineArgumentsDecoded pattern on Windows. */
+    private static final String WINDOWS_DEFAULT_DECODED_PATTERN = "[a-zA-Z0-9\\Q-_.\\/:\\E]+";
 
 
     @Test
@@ -246,6 +261,164 @@ public class TestCGIServlet extends TomcatBaseTest {
         rc = getUrl("http://localhost:" + getPort() + "/dir/Test.cgi", res, null);
         Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
         Assert.assertFalse(res.toString().contains("CGI-OK"));
+    }
+
+
+    /*
+     * CVE-2019-0232. Command line arguments generated from the query string
+     * must not be passed to the CGI script unless explicitly enabled.
+     */
+    @Test
+    public void testCmdLineArgumentsDisabledByDefault() throws Exception {
+        Assume.assumeFalse(isWindows());
+
+        ByteChunk res = new ByteChunk();
+        int rc = doArgsRequest(null, "foo+bar", res);
+
+        String body = res.toString();
+        Assert.assertEquals(body, HttpServletResponse.SC_OK, rc);
+        Assert.assertTrue(body, body.contains(ARGS_MARKER));
+        Assert.assertTrue(body, body.contains("ARGC=[0]"));
+    }
+
+
+    /*
+     * When enabled, valid command line arguments are passed to the CGI script.
+     */
+    @Test
+    public void testCmdLineArgumentsEnabled() throws Exception {
+        Assume.assumeFalse(isWindows());
+
+        Map<String,String> initParameters = new HashMap<>();
+        initParameters.put("enableCmdLineArguments", "true");
+
+        ByteChunk res = new ByteChunk();
+        int rc = doArgsRequest(initParameters, "foo+bar", res);
+
+        String body = res.toString();
+        Assert.assertEquals(body, HttpServletResponse.SC_OK, rc);
+        Assert.assertTrue(body, body.contains(ARGS_MARKER));
+        Assert.assertTrue(body, body.contains("ARGC=[2]"));
+        Assert.assertTrue(body, body.contains("ARG1=[foo]"));
+        Assert.assertTrue(body, body.contains("ARG2=[bar]"));
+    }
+
+
+    /*
+     * CVE-2019-0232. A decoded command line argument that contains characters
+     * that may be used to inject commands when Java passes the arguments to the
+     * OS (Windows is the known problem case so the Windows default pattern is
+     * used here) must cause the request to be rejected and the CGI script must
+     * not be executed.
+     */
+    @Test
+    public void testCmdLineArgumentDecodedInjectionRejected01() throws Exception {
+        doTestCmdLineArgumentDecodedRejected("%26dir");
+    }
+
+
+    @Test
+    public void testCmdLineArgumentDecodedInjectionRejected02() throws Exception {
+        doTestCmdLineArgumentDecodedRejected("foo+%22%26dir");
+    }
+
+
+    @Test
+    public void testCmdLineArgumentDecodedInjectionRejected03() throws Exception {
+        doTestCmdLineArgumentDecodedRejected("%7Cdir");
+    }
+
+
+    @Test
+    public void testCmdLineArgumentDecodedInjectionRejected04() throws Exception {
+        doTestCmdLineArgumentDecodedRejected("%3Cfoo");
+    }
+
+
+    private void doTestCmdLineArgumentDecodedRejected(String queryString) throws Exception {
+        Assume.assumeFalse(isWindows());
+
+        Map<String,String> initParameters = new HashMap<>();
+        initParameters.put("enableCmdLineArguments", "true");
+        initParameters.put("cmdLineArgumentsDecoded", WINDOWS_DEFAULT_DECODED_PATTERN);
+
+        ByteChunk res = new ByteChunk();
+        int rc = doArgsRequest(initParameters, queryString, res);
+
+        String body = res.toString();
+        Assert.assertEquals("Query string [" + queryString + "] Response body [" + body + "]",
+                HttpServletResponse.SC_NOT_FOUND, rc);
+        Assert.assertFalse(body, body.contains(ARGS_MARKER));
+    }
+
+
+    /*
+     * Arguments that match the restrictive decoded pattern are still passed.
+     */
+    @Test
+    public void testCmdLineArgumentDecodedAllowed() throws Exception {
+        Assume.assumeFalse(isWindows());
+
+        Map<String,String> initParameters = new HashMap<>();
+        initParameters.put("enableCmdLineArguments", "true");
+        initParameters.put("cmdLineArgumentsDecoded", WINDOWS_DEFAULT_DECODED_PATTERN);
+
+        ByteChunk res = new ByteChunk();
+        int rc = doArgsRequest(initParameters, "foo.txt+a%2Fb", res);
+
+        String body = res.toString();
+        Assert.assertEquals(body, HttpServletResponse.SC_OK, rc);
+        Assert.assertTrue(body, body.contains(ARGS_MARKER));
+        Assert.assertTrue(body, body.contains("ARGC=[2]"));
+        Assert.assertTrue(body, body.contains("ARG1=[foo.txt]"));
+        Assert.assertTrue(body, body.contains("ARG2=[a/b]"));
+    }
+
+
+    /*
+     * An encoded command line argument that does not match the configured
+     * cmdLineArgumentsEncoded pattern must cause the request to be rejected.
+     */
+    @Test
+    public void testCmdLineArgumentEncodedRejected() throws Exception {
+        Assume.assumeFalse(isWindows());
+
+        Map<String,String> initParameters = new HashMap<>();
+        initParameters.put("enableCmdLineArguments", "true");
+        initParameters.put("cmdLineArgumentsEncoded", "[a-zA-Z0-9]+");
+
+        ByteChunk res = new ByteChunk();
+        int rc = doArgsRequest(initParameters, "foo+%22bar", res);
+
+        String body = res.toString();
+        Assert.assertEquals(body, HttpServletResponse.SC_NOT_FOUND, rc);
+        Assert.assertFalse(body, body.contains(ARGS_MARKER));
+    }
+
+
+    private int doArgsRequest(Map<String,String> initParameters, String queryString,
+            ByteChunk res) throws Exception {
+        File appDir = createApp();
+        File script = new File(appDir, "WEB-INF/cgi/args.sh");
+        Files.write(script.toPath(), ARGS_SCRIPT.getBytes(StandardCharsets.ISO_8859_1));
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctx = tomcat.addContext("", appDir.getAbsolutePath());
+
+        Wrapper w = Tomcat.addServlet(ctx, "cgi", new CGIServlet());
+        w.addInitParameter("cgiPathPrefix", CGI_PREFIX);
+        w.addInitParameter("executable", "/bin/sh");
+        if (initParameters != null) {
+            for (Map.Entry<String,String> entry : initParameters.entrySet()) {
+                w.addInitParameter(entry.getKey(), entry.getValue());
+            }
+        }
+        ctx.addServletMappingDecoded("/cgi-bin/*", "cgi");
+
+        tomcat.start();
+
+        return getUrl("http://localhost:" + getPort() + "/cgi-bin/args.sh?" + queryString,
+                res, null);
     }
 
 
