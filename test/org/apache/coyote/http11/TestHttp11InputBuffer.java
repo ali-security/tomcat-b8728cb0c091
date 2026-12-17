@@ -689,6 +689,20 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
 
 
     @Test
+    public void testInvalidHttp09Method() {
+
+        String[] request = new String[1];
+        request[0] = "POST /test" + SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.getResponseLine().contains("400"));
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
     public void testInvalidHeaderValueIgnored() {
         // Invalid values for other headers are ignored rather than rejected
         Bug51557Client client = new Bug51557Client("X-Bug51557Invalid",
