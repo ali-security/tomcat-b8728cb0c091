@@ -563,6 +563,98 @@ public class TestUtf8 {
     }
 
 
+    @Test
+    public void testDecodeSupplementaryOverflowHasArray() {
+        doTestSupplementaryOverflow(false);
+    }
+
+
+    @Test
+    public void testDecodeSupplementaryOverflowNotHasArray() {
+        doTestSupplementaryOverflow(true);
+    }
+
+
+    /*
+     * A supplementary character (4 byte UTF-8 sequence, 2 UTF-16 chars) that
+     * does not fit in the space remaining in the output buffer must trigger an
+     * OVERFLOW with the input positioned at the first byte of that sequence
+     * and the output positioned after the last char written. Otherwise a
+     * caller that empties the output buffer on overflow either never makes
+     * progress (infinite loop) or skips part of the input.
+     */
+    private void doTestSupplementaryOverflow(boolean direct) {
+        // U+1F600
+        byte[] supplementary =
+                new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 };
+        String supplementaryChars = "\uD83D\uDE00";
+
+        CharsetDecoder decoder = new Utf8Decoder();
+        decoder.onMalformedInput(CodingErrorAction.REPORT);
+        decoder.onUnmappableCharacter(CodingErrorAction.REPORT);
+
+        // Supplementary character only, room for just one char
+        ByteBuffer bb = createByteBuffer(supplementary, direct);
+        CharBuffer cb = CharBuffer.allocate(1);
+        CoderResult cr = decoder.decode(bb, cb, false);
+        Assert.assertTrue(cr.isOverflow());
+        Assert.assertEquals(0, bb.position());
+        Assert.assertEquals(0, cb.position());
+
+        // Room for two chars - supplementary character fits
+        cb = CharBuffer.allocate(2);
+        cr = decoder.decode(bb, cb, false);
+        Assert.assertTrue(cr.isUnderflow());
+        Assert.assertEquals(supplementary.length, bb.position());
+        cb.flip();
+        Assert.assertEquals(supplementaryChars, cb.toString());
+
+        // "A", U+1F600, "B" with room for "A" plus one char
+        byte[] input = new byte[] { 0x41, supplementary[0], supplementary[1],
+                supplementary[2], supplementary[3], 0x42 };
+        decoder.reset();
+        bb = createByteBuffer(input, direct);
+        cb = CharBuffer.allocate(2);
+        cr = decoder.decode(bb, cb, false);
+        Assert.assertTrue(cr.isOverflow());
+        // "A" has been consumed and written, supplementary character has not
+        Assert.assertEquals(1, bb.position());
+        Assert.assertEquals(1, cb.position());
+
+        // Empty the output buffer on every overflow and continue
+        StringBuilder result = new StringBuilder();
+        int overflowCount = 0;
+        while (cr.isOverflow()) {
+            overflowCount++;
+            Assert.assertTrue("Decoder is not making progress",
+                    overflowCount <= input.length);
+            cb.flip();
+            result.append(cb);
+            cb.clear();
+            cr = decoder.decode(bb, cb, false);
+        }
+        Assert.assertTrue(cr.toString(), cr.isUnderflow());
+        cb.flip();
+        result.append(cb);
+        Assert.assertEquals(input.length, bb.position());
+        Assert.assertEquals("A" + supplementaryChars + "B", result.toString());
+    }
+
+
+    private static ByteBuffer createByteBuffer(byte[] input, boolean direct) {
+        ByteBuffer bb;
+        if (direct) {
+            bb = ByteBuffer.allocateDirect(input.length);
+            bb.put(input);
+            bb.flip();
+        } else {
+            bb = ByteBuffer.wrap(input);
+        }
+        Assert.assertTrue(bb.hasArray() != direct);
+        return bb;
+    }
+
+
     private void doTest(CharsetDecoder decoder, Utf8TestCase testCase,
             int flags) {
 
