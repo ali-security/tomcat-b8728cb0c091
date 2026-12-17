@@ -119,6 +119,16 @@ public final class Parameters {
     }
 
 
+    /**
+     * Returns the number of parameters.
+     *
+     * @return the number of parameters
+     */
+    public int size() {
+        return parameterCount;
+    }
+
+
     public void recycle() {
         parameterCount = 0;
         paramHashValues.clear();
