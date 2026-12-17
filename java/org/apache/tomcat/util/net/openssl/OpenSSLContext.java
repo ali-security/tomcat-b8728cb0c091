@@ -263,12 +263,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 SSLContext.setCACertificate(ctx,
                         SSLHostConfig.adjustRelativePath(sslHostConfig.getCaCertificateFile()),
                         SSLHostConfig.adjustRelativePath(sslHostConfig.getCaCertificatePath()));
-                // Set revocation
-                SSLContext.setCARevocation(ctx,
-                        SSLHostConfig.adjustRelativePath(
-                                sslHostConfig.getCertificateRevocationListFile()),
-                        SSLHostConfig.adjustRelativePath(
-                                sslHostConfig.getCertificateRevocationListPath()));
             } else {
                 X509KeyManager keyManager = chooseKeyManager(kms);
                 String alias = certificate.getCertificateKeyAlias();
@@ -306,6 +300,17 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 break;
             }
             SSLContext.setVerify(ctx, value, sslHostConfig.getCertificateVerificationDepth());
+            // Set revocation for every certificate source, not only PEM files.
+            // This follows setVerify() so that the certificate store has been
+            // initialised even when no CA certificate file or path is
+            // configured (always the case for a key store certificate).
+            // Some tomcat-native releases before 1.2.22 require that store
+            // (BZ 63500).
+            SSLContext.setCARevocation(ctx,
+                    SSLHostConfig.adjustRelativePath(
+                            sslHostConfig.getCertificateRevocationListFile()),
+                    SSLHostConfig.adjustRelativePath(
+                            sslHostConfig.getCertificateRevocationListPath()));
 
             if (tms != null) {
                 final X509TrustManager manager = chooseTrustManager(tms);
