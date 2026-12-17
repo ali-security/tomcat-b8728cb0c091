@@ -18,10 +18,12 @@ package org.apache.catalina.servlets;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FilenameFilter;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -29,10 +31,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 
+import javax.servlet.ServletContext;
+import javax.servlet.ServletException;
+import javax.servlet.ServletInputStream;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletRequestWrapper;
 import javax.servlet.http.HttpServletResponse;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -43,6 +51,8 @@ import static org.apache.catalina.startup.SimpleHttpClient.CRLF;
 
 import org.apache.catalina.Context;
 import org.apache.catalina.Wrapper;
+import org.apache.catalina.session.FileStore;
+import org.apache.catalina.session.PersistentManager;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
@@ -668,6 +678,151 @@ public class TestDefaultServlet extends TomcatBaseTest {
         return res.toString();
     }
 
+    /*
+     * The temporary file used for a partial PUT must not be named after the
+     * request path. If it is, /sub/secret.txt and /sub.secret.txt share the
+     * same temporary file and a partial PUT to one path exposes the content
+     * written by a partial PUT to the other path.
+     */
+    @Test
+    public void testPartialPutPathEquivalence() throws Exception {
+        File docBase = createPartialPutDocBase("partial-put-equivalence");
+        File subDir = new File(docBase, "sub");
+        if (!subDir.isDirectory() && !subDir.mkdirs()) {
+            fail("Unable to create directory [" + subDir + "]");
+        }
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", docBase.getAbsolutePath());
+        Wrapper w = Tomcat.addServlet(ctxt, "default", DefaultServlet.class.getName());
+        w.addInitParameter("readonly", "false");
+        ctxt.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        // Disable caching
+        ctxt.getResources().setCachingAllowed(false);
+
+        String secret = "SENSITIVE-DATA";
+        PartialPutClient client = new PartialPutClient(getPort());
+
+        // Partial PUT of a security sensitive resource
+        client.doPut("/sub/secret.txt",
+                "bytes 0-" + (secret.length() - 1) + "/" + secret.length(), secret);
+        assertTrue(client.getResponseLine(), client.isResponse201());
+
+        // Partial PUT to an equivalent path that only writes the first byte
+        client.doPut("/sub.secret.txt", "bytes 0-0/" + secret.length(), "X");
+        assertTrue(client.getResponseLine(), client.isResponse201());
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/sub.secret.txt", res, null);
+        assertEquals(HttpServletResponse.SC_OK, rc);
+        String content = res.toString();
+        assertEquals(secret.length(), content.length());
+        assertTrue(content, content.startsWith("X"));
+        assertFalse(content, content.contains(secret.substring(1)));
+
+        // The sensitive resource must be unchanged
+        rc = getUrl("http://localhost:" + getPort() + "/sub/secret.txt", res, null);
+        assertEquals(HttpServletResponse.SC_OK, rc);
+        assertEquals(secret, res.toString());
+
+        assertNoPartialPutTempFiles(ctxt, "secret.txt");
+    }
+
+    /*
+     * A partial PUT must not be able to place a file in the work directory
+     * that file based session persistence (which uses the work directory by
+     * default) would treat as a persisted session and deserialize.
+     */
+    @Test
+    public void testPartialPutCannotPlantSessionFile() throws Exception {
+        File docBase = createPartialPutDocBase("partial-put-session");
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", docBase.getAbsolutePath());
+
+        PersistentManager manager = new PersistentManager();
+        FileStore store = new FileStore();
+        manager.setStore(store);
+        ctxt.setManager(manager);
+
+        Wrapper w = Tomcat.addServlet(ctxt, "default", DefaultServlet.class.getName());
+        w.addInitParameter("readonly", "false");
+        ctxt.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        // Disable caching
+        ctxt.getResources().setCachingAllowed(false);
+
+        String payload = "serialized-session-payload";
+        PartialPutClient client = new PartialPutClient(getPort());
+        client.doPut("/attacker.session",
+                "bytes 0-" + (payload.length() - 1) + "/" + payload.length(), payload);
+        assertTrue(client.getResponseLine(), client.isResponse201());
+
+        File tempDir = (File) ctxt.getServletContext().getAttribute(ServletContext.TEMPDIR);
+        assertNotNull(tempDir);
+        assertFalse(new File(tempDir, ".attacker.session").exists());
+
+        String[] keys = store.keys();
+        assertEquals(Arrays.toString(keys), 0, keys.length);
+
+        assertNoPartialPutTempFiles(ctxt, "attacker.session");
+    }
+
+    /*
+     * The temporary file used for a partial PUT must be removed if processing
+     * of the partial PUT fails.
+     */
+    @Test
+    public void testPartialPutTempFileRemovedOnFailure() throws Exception {
+        File docBase = createPartialPutDocBase("partial-put-failure");
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", docBase.getAbsolutePath());
+        Wrapper w = Tomcat.addServlet(ctxt, "default", new FailingInputDefaultServlet());
+        w.addInitParameter("readonly", "false");
+        ctxt.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        // Disable caching
+        ctxt.getResources().setCachingAllowed(false);
+
+        PartialPutClient client = new PartialPutClient(getPort());
+        client.doPut("/test.txt", "bytes 0-3/4", "abcd");
+        assertTrue(client.getResponseLine(), client.isResponse500());
+
+        assertFalse(new File(docBase, "test.txt").exists());
+
+        assertNoPartialPutTempFiles(ctxt, "test.txt");
+    }
+
+    private File createPartialPutDocBase(String name) {
+        File docBase = new File(getTemporaryDirectory(), name);
+        if (!docBase.isDirectory() && !docBase.mkdirs()) {
+            fail("Unable to create directory [" + docBase + "]");
+        }
+        return docBase;
+    }
+
+    private static void assertNoPartialPutTempFiles(Context ctxt, final String resourceName) {
+        File tempDir = (File) ctxt.getServletContext().getAttribute(ServletContext.TEMPDIR);
+        assertNotNull(tempDir);
+        String[] tempFiles = tempDir.list(new FilenameFilter() {
+            @Override
+            public boolean accept(File dir, String name) {
+                return name.contains(resourceName) || name.startsWith("put-part-");
+            }
+        });
+        if (tempFiles != null) {
+            assertEquals(Arrays.toString(tempFiles), 0, tempFiles.length);
+        }
+    }
+
     public static int getUrl(String path, ByteChunk out,
             Map<String, List<String>> resHead) throws IOException {
         out.recycle();
@@ -695,6 +850,61 @@ public class TestDefaultServlet extends TomcatBaseTest {
         @Override
         public boolean isResponseBodyOK() {
             return true;
+        }
+    }
+
+    private static class PartialPutClient extends SimpleHttpClient {
+
+        private final int port;
+
+        public PartialPutClient(int port) {
+            this.port = port;
+            setPort(port);
+        }
+
+        public void doPut(String uri, String contentRange, String body) throws Exception {
+            reset();
+            connect();
+            setRequest(new String[] {
+                    "PUT " + uri + " HTTP/1.1" + CRLF +
+                    "Host: localhost:" + port + CRLF +
+                    "Content-Range: " + contentRange + CRLF +
+                    "Content-Length: " + body.length() + CRLF +
+                    "Connection: close" + CRLF +
+                    CRLF +
+                    body
+            });
+            processRequest(false);
+            disconnect();
+        }
+
+        public boolean isResponse201() {
+            return responseLineStartsWith("HTTP/1.1 201");
+        }
+
+        @Override
+        public boolean isResponseBodyOK() {
+            return true;
+        }
+    }
+
+    /*
+     * Fails the partial PUT while the request body is being copied to the
+     * temporary file.
+     */
+    public static final class FailingInputDefaultServlet extends DefaultServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doPut(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            super.doPut(new HttpServletRequestWrapper(req) {
+                @Override
+                public ServletInputStream getInputStream() throws IOException {
+                    throw new IOException("Simulated failure reading the request body");
+                }
+            }, resp);
         }
     }
 }
