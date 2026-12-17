@@ -593,6 +593,81 @@ public class TestDefaultServlet extends TomcatBaseTest {
         tomcat.stop();
     }
 
+    private static final String GLOBAL_XSLT_MARKER = "GLOBAL-XSLT-LISTING-MARKER";
+
+    /*
+     * Verifies that a globalXsltFile located in $CATALINA_BASE/conf is used to
+     * render directory listings.
+     */
+    @Test
+    public void testGlobalXsltFileInsideConf() throws Exception {
+        String listing = doTestGlobalXsltFile("conf", "listing.xsl");
+        Assert.assertTrue(listing, listing.contains(GLOBAL_XSLT_MARKER));
+    }
+
+    /*
+     * Verifies that a globalXsltFile located outside of $CATALINA_BASE/conf is
+     * ignored, even when the directory containing it is a sibling of conf
+     * whose name starts with "conf".
+     */
+    @Test
+    public void testGlobalXsltFileOutsideConf() throws Exception {
+        String listing = doTestGlobalXsltFile("conf-evil", "../conf-evil/listing.xsl");
+        Assert.assertFalse(listing, listing.contains(GLOBAL_XSLT_MARKER));
+    }
+
+    private String doTestGlobalXsltFile(String xsltDirName, String globalXsltFile)
+            throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File catalinaBase = getTemporaryDirectory();
+
+        File conf = new File(catalinaBase, "conf");
+        if (!conf.isDirectory() && !conf.mkdirs()) {
+            fail("Unable to create directory [" + conf + "]");
+        }
+
+        File xsltDir = new File(catalinaBase, xsltDirName);
+        if (!xsltDir.isDirectory() && !xsltDir.mkdirs()) {
+            fail("Unable to create directory [" + xsltDir + "]");
+        }
+        File xslt = new File(xsltDir, "listing.xsl");
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(xslt), "UTF-8")) {
+            w.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+                    "<xsl:stylesheet version=\"1.0\"" +
+                    " xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">\n" +
+                    "<xsl:output method=\"html\" encoding=\"UTF-8\"/>\n" +
+                    "<xsl:template match=\"/\">\n" +
+                    "<html><body><p>" + GLOBAL_XSLT_MARKER + "</p></body></html>\n" +
+                    "</xsl:template>\n" +
+                    "</xsl:stylesheet>\n");
+        }
+
+        File appDir = new File(catalinaBase, "listing-app");
+        if (!appDir.isDirectory() && !appDir.mkdirs()) {
+            fail("Unable to create directory [" + appDir + "]");
+        }
+        try (Writer w = new OutputStreamWriter(
+                new FileOutputStream(new File(appDir, "content.txt")), "UTF-8")) {
+            w.write("content");
+        }
+
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+        Wrapper defaultServlet = Tomcat.addServlet(ctxt, "default",
+                "org.apache.catalina.servlets.DefaultServlet");
+        defaultServlet.addInitParameter("listings", "true");
+        defaultServlet.addInitParameter("globalXsltFile", globalXsltFile);
+        ctxt.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+
+        return res.toString();
+    }
+
     public static int getUrl(String path, ByteChunk out,
             Map<String, List<String>> resHead) throws IOException {
         out.recycle();
