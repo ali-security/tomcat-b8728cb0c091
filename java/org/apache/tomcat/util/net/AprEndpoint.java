@@ -31,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock;
 
 import org.apache.juli.logging.Log;
@@ -2281,6 +2282,13 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
         private final Object closedLock = new Object();
         private volatile boolean closed = false;
 
+        /*
+         * Serialises closing the socket with other uses of the native socket
+         * (e.g. the populate* methods) so the socket is never closed while in
+         * use as that could trigger a JVM crash.
+         */
+        private final Lock socketLock = new ReentrantLock();
+
         // This field should only be used by Poller#run()
         private int pollerFlags = 0;
 
@@ -2298,6 +2306,11 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
             }
 
             socketBufferHandler = new SocketBufferHandler(6 * 1500, 6 * 1500, true);
+        }
+
+
+        public Lock getLock() {
+            return socketLock;
         }
 
 
@@ -2440,17 +2453,23 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
 
         @Override
         public void close() {
-            synchronized (closedLock) {
-                // APR typically crashes if the same socket is closed twice so
-                // make sure that doesn't happen.
-                if (closed) {
-                    return;
+            Lock lock = getLock();
+            lock.lock();
+            try {
+                synchronized (closedLock) {
+                    // APR typically crashes if the same socket is closed twice so
+                    // make sure that doesn't happen.
+                    if (closed) {
+                        return;
+                    }
+                    closed = true;
+                    if (sslOutputBuffer != null) {
+                        ByteBufferUtils.cleanDirectBuffer(sslOutputBuffer);
+                    }
+                    ((AprEndpoint) getEndpoint()).getPoller().close(getSocket().longValue());
                 }
-                closed = true;
-                if (sslOutputBuffer != null) {
-                    ByteBufferUtils.cleanDirectBuffer(sslOutputBuffer);
-                }
-                ((AprEndpoint) getEndpoint()).getPoller().close(getSocket().longValue());
+            } finally {
+                lock.unlock();
             }
         }
 
@@ -2608,25 +2627,31 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
 
         @Override
         protected void populateRemoteAddr() {
-            if (closed) {
-                return;
-            }
+            Lock lock = getLock();
+            lock.lock();
             try {
+                if (closed) {
+                    return;
+                }
                 long socket = getSocket().longValue();
                 long sa = Address.get(Socket.APR_REMOTE, socket);
                 remoteAddr = Address.getip(sa);
             } catch (Exception e) {
                 log.warn(sm.getString("endpoint.warn.noRemoteAddr", getSocket()), e);
+            } finally {
+                lock.unlock();
             }
         }
 
 
         @Override
         protected void populateRemoteHost() {
-            if (closed) {
-                return;
-            }
+            Lock lock = getLock();
+            lock.lock();
             try {
+                if (closed) {
+                    return;
+                }
                 long socket = getSocket().longValue();
                 long sa = Address.get(Socket.APR_REMOTE, socket);
                 remoteHost = Address.getnameinfo(sa, 0);
@@ -2635,68 +2660,86 @@ public class AprEndpoint extends AbstractEndpoint<Long> implements SNICallBack {
                 }
             } catch (Exception e) {
                 log.warn(sm.getString("endpoint.warn.noRemoteHost", getSocket()), e);
+            } finally {
+                lock.unlock();
             }
         }
 
 
         @Override
         protected void populateRemotePort() {
-            if (closed) {
-                return;
-            }
+            Lock lock = getLock();
+            lock.lock();
             try {
+                if (closed) {
+                    return;
+                }
                 long socket = getSocket().longValue();
                 long sa = Address.get(Socket.APR_REMOTE, socket);
                 Sockaddr addr = Address.getInfo(sa);
                 remotePort = addr.port;
             } catch (Exception e) {
                 log.warn(sm.getString("endpoint.warn.noRemotePort", getSocket()), e);
+            } finally {
+                lock.unlock();
             }
         }
 
 
         @Override
         protected void populateLocalName() {
-            if (closed) {
-                return;
-            }
+            Lock lock = getLock();
+            lock.lock();
             try {
+                if (closed) {
+                    return;
+                }
                 long socket = getSocket().longValue();
                 long sa = Address.get(Socket.APR_LOCAL, socket);
                 localName =Address.getnameinfo(sa, 0);
             } catch (Exception e) {
                 log.warn(sm.getString("endpoint.warn.noLocalName"), e);
+            } finally {
+                lock.unlock();
             }
         }
 
 
         @Override
         protected void populateLocalAddr() {
-            if (closed) {
-                return;
-            }
+            Lock lock = getLock();
+            lock.lock();
             try {
+                if (closed) {
+                    return;
+                }
                 long socket = getSocket().longValue();
                 long sa = Address.get(Socket.APR_LOCAL, socket);
                 localAddr = Address.getip(sa);
             } catch (Exception e) {
                 log.warn(sm.getString("endpoint.warn.noLocalAddr"), e);
+            } finally {
+                lock.unlock();
             }
         }
 
 
         @Override
         protected void populateLocalPort() {
-            if (closed) {
-                return;
-            }
+            Lock lock = getLock();
+            lock.lock();
             try {
+                if (closed) {
+                    return;
+                }
                 long socket = getSocket().longValue();
                 long sa = Address.get(Socket.APR_LOCAL, socket);
                 Sockaddr addr = Address.getInfo(sa);
                 localPort = addr.port;
             } catch (Exception e) {
                 log.warn(sm.getString("endpoint.warn.noLocalPort"), e);
+            } finally {
+                lock.unlock();
             }
         }
 
