@@ -167,6 +167,55 @@ public class TestDefaultServletPut extends TomcatBaseTest {
     }
 
 
+    /*
+     * CVE-2017-12617: a PUT to a path with a trailing '/' must not create a
+     * file with the name minus the trailing '/' (e.g. a JSP that would then
+     * be executed by the JSP servlet).
+     */
+    @Test
+    public void testPutTrailingSlashDoesNotCreateFile() throws Exception {
+        File dir = new File(tempDocBase, "dir");
+        Assert.assertTrue(dir.mkdirs() || dir.isDirectory());
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", tempDocBase.getAbsolutePath());
+
+        Wrapper w = Tomcat.addServlet(ctxt, "default", DefaultServlet.class.getName());
+        w.addInitParameter("readonly", "false");
+        ctxt.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        ctxt.getResources().setCachingAllowed(false);
+
+        String body = "<% out.println(\"pwned\"); %>";
+
+        doPutTrailingSlash("/evil.jsp/", body);
+        Assert.assertFalse(new File(tempDocBase, "evil.jsp").exists());
+
+        doPutTrailingSlash("/dir/evil.jsp/", body);
+        Assert.assertFalse(new File(dir, "evil.jsp").exists());
+    }
+
+
+    private void doPutTrailingSlash(String uri, String body) throws Exception {
+        PutClient putClient = new PutClient(getPort());
+        putClient.setRequest(new String[] {
+                "PUT " + uri + " HTTP/1.1" + CRLF +
+                "Host: localhost:" + getPort() + CRLF +
+                "Content-Length: " + body.length() + CRLF +
+                "Connection: close" + CRLF +
+                CRLF +
+                body
+        });
+        putClient.connect();
+        putClient.processRequest(false);
+        Assert.assertTrue(putClient.getResponseLine(),
+                putClient.responseLineStartsWith("HTTP/1.1 409"));
+        putClient.disconnect();
+    }
+
+
     private static class PutClient extends SimpleHttpClient {
 
         public PutClient(int port) {
