@@ -318,4 +318,42 @@ public class TestHttp2Section_4_3 extends Http2TestBase {
         Assert.assertTrue(output.getTrace(), output.getTrace().startsWith(
                 "0-Goaway-[1]-[" + Http2Error.COMPRESSION_ERROR.getCode() + "]-["));
     }
+
+
+    /*
+     * Bug 60232 / CVE-2016-6817: a header block larger than the default
+     * header read buffer must be read (not loop forever).
+     */
+    @Test
+    public void testHeaderLargerThanDefaultReadBuffer() throws Exception {
+        // HTTP2 upgrade
+        http2Connect();
+
+        StringBuilder value = new StringBuilder();
+        for (int i = 0; i < 4000; i++) {
+            value.append('x');
+        }
+
+        List<Header> headers = new ArrayList<>();
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":path", "/simple"));
+        headers.add(new Header(":authority", "localhost:" + getPort()));
+        headers.add(new Header("x-large", value.toString()));
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(8192);
+        buildGetRequest(frameHeader, headersPayload, null, headers, 3);
+        Assert.assertTrue(headersPayload.limit() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
+
+        writeFrame(frameHeader, headersPayload);
+
+        readSimpleGetResponse();
+        Assert.assertEquals(getSimpleResponseTrace(3), output.getTrace());
+        output.clearTrace();
+
+        // A following normal request on the same connection still works
+        sendSimpleGetRequest(5);
+        readSimpleGetResponse();
+        Assert.assertEquals(getSimpleResponseTrace(5), output.getTrace());
+    }
 }
