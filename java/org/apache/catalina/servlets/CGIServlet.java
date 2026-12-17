@@ -41,12 +41,16 @@ import javax.servlet.RequestDispatcher;
 import javax.servlet.ServletConfig;
 import javax.servlet.ServletContext;
 import javax.servlet.ServletException;
+import javax.servlet.UnavailableException;
 import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import javax.servlet.http.HttpSession;
 
+import org.apache.catalina.Globals;
+import org.apache.catalina.WebResource;
+import org.apache.catalina.WebResourceRoot;
 import org.apache.catalina.util.IOTools;
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
@@ -282,6 +286,9 @@ public final class CGIServlet extends HttpServlet {
     /** the shell environment variables to be passed to the CGI script */
     private final Hashtable<String,String> shellEnv = new Hashtable<>();
 
+    /** the web resources of the web application, used to locate CGI scripts */
+    private transient WebResourceRoot resources = null;
+
     /**
      * Sets instance variables.
      * <P>
@@ -340,6 +347,14 @@ public final class CGIServlet extends HttpServlet {
         if (getServletConfig().getInitParameter("envHttpHeaders") != null) {
             envHttpHeadersPattern =
                     Pattern.compile(getServletConfig().getInitParameter("envHttpHeaders"));
+        }
+
+        // Load the web resources
+        resources = (WebResourceRoot) getServletContext().getAttribute(
+                Globals.RESOURCES_ATTR);
+
+        if (resources == null) {
+            throw new UnavailableException(sm.getString("cgiServlet.noResources"));
         }
     }
 
@@ -570,9 +585,6 @@ public final class CGIServlet extends HttpServlet {
         /** pathInfo for the current request */
         private String pathInfo = null;
 
-        /** real file system directory of the enclosing servlet's web app */
-        private String webAppRootDir = null;
-
         /** tempdir for context - used to expand scripts in unexpanded wars */
         private File tmpDir = null;
 
@@ -626,7 +638,6 @@ public final class CGIServlet extends HttpServlet {
          */
         protected void setupFromContext(ServletContext context) {
             this.context = context;
-            this.webAppRootDir = context.getRealPath("/");
             this.tmpDir = (File) context.getAttribute(ServletContext.TEMPDIR);
         }
 
@@ -722,7 +733,9 @@ public final class CGIServlet extends HttpServlet {
          *</p>
          *
          * @param pathInfo       String from HttpServletRequest.getPathInfo()
-         * @param webAppRootDir  String from context.getRealPath("/")
+         * @param webAppRootDir  String from context.getRealPath("/"). This is
+         *                       ignored as CGI scripts are located via the web
+         *                       application's resources.
          * @param contextPath    String as from
          *                       HttpServletRequest.getContextPath()
          * @param servletPath    String as from
@@ -757,47 +770,120 @@ public final class CGIServlet extends HttpServlet {
         protected String[] findCGI(String pathInfo, String webAppRootDir,
                                    String contextPath, String servletPath,
                                    String cgiPathPrefix) {
+            return findCGI(contextPath, servletPath, pathInfo, cgiPathPrefix);
+        }
+
+
+        /**
+         * Resolves core information about the cgi script. The script is
+         * located via the web application's resources so that the same checks
+         * (case sensitivity, canonical path, linking restrictions) that are
+         * applied to any other web application resource are applied to the
+         * CGI script.
+         *
+         * @param contextPath    String as from
+         *                       HttpServletRequest.getContextPath()
+         * @param servletPath    String as from
+         *                       HttpServletRequest.getServletPath()
+         * @param pathInfo       String from HttpServletRequest.getPathInfo()
+         * @param cgiPathPrefix  subdirectory of the web application root
+         *                       below which the web app's CGIs may be stored;
+         *                       can be null. The CGI search path will start at
+         *                       the web application root + "/" + cgiPathPrefix
+         *                       (or the web application root alone if
+         *                       cgiPathPrefix is null).
+         *
+         * @return The path, script name, CGI name and simple name of the
+         *         script or an array of <code>null</code>s if no CGI script
+         *         was found. See
+         *         {@link #findCGI(String, String, String, String, String)}
+         *         for details.
+         */
+        protected String[] findCGI(String contextPath, String servletPath,
+                                   String pathInfo, String cgiPathPrefix) {
             String path = null;
             String name = null;
             String scriptname = null;
 
-            if (webAppRootDir != null &&
-                    webAppRootDir.lastIndexOf(File.separator) == (webAppRootDir.length() - 1)) {
-                //strip the trailing "/" from the webAppRootDir
-                webAppRootDir = webAppRootDir.substring(0, (webAppRootDir.length() - 1));
-            }
-
-            if (cgiPathPrefix != null) {
-                webAppRootDir = webAppRootDir + File.separator + cgiPathPrefix;
+            StringBuilder cgiPath = new StringBuilder();
+            if (cgiPathPrefix != null && cgiPathPrefix.length() > 0) {
+                cgiPath.append('/');
+                cgiPath.append(cgiPathPrefix);
             }
 
             if (log.isDebugEnabled()) {
-                log.debug(sm.getString("cgiServlet.find.path", pathInfo, webAppRootDir));
+                log.debug(sm.getString("cgiServlet.find.path", pathInfo, cgiPath));
             }
 
-            File currentLocation = new File(webAppRootDir);
+            WebResource cgiScript = null;
             StringTokenizer dirWalker = new StringTokenizer(pathInfo, "/");
-            if (log.isDebugEnabled()) {
-                log.debug(sm.getString("cgiServlet.find.location",
-                        currentLocation.getAbsolutePath()));
-            }
             StringBuilder cginameBuilder = new StringBuilder();
-            while (!currentLocation.isFile() && dirWalker.hasMoreElements()) {
-                String nextElement = (String) dirWalker.nextElement();
-                currentLocation = new File(currentLocation, nextElement);
+            while ((cgiScript == null || !cgiScript.isFile()) && dirWalker.hasMoreElements()) {
+                String nextElement = dirWalker.nextToken();
+                cgiPath.append('/').append(nextElement);
                 cginameBuilder.append('/').append(nextElement);
                 if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("cgiServlet.find.location",
-                            currentLocation.getAbsolutePath()));
+                    log.debug(sm.getString("cgiServlet.find.location", cgiPath));
                 }
+                cgiScript = resources.getResource(cgiPath.toString());
             }
             String cginame = cginameBuilder.toString();
-            if (!currentLocation.isFile()) {
+            if (cgiScript == null || !cgiScript.isFile()) {
                 return new String[] { null, null, null, null };
             }
 
-            path = currentLocation.getAbsolutePath();
-            name = currentLocation.getName();
+            path = cgiScript.getCanonicalPath();
+            if (path == null) {
+                /*
+                 * The script doesn't exist directly on the file system. It
+                 * might be located in an archive or similar. Such scripts are
+                 * extracted to the web application's temporary file location.
+                 */
+                File tmpCgiFile = new File(tmpDir + cgiPath.toString());
+                if (!tmpCgiFile.exists()) {
+
+                    // Create directories
+                    File parent = tmpCgiFile.getParentFile();
+                    if (!parent.mkdirs() && !parent.isDirectory()) {
+                        log.warn(sm.getString("cgiServlet.expandCreateDirFail",
+                                parent.getAbsolutePath()));
+                        return new String[] { null, null, null, null };
+                    }
+
+                    try (InputStream is = cgiScript.getInputStream()) {
+                        synchronized (expandFileLock) {
+                            // Check if file was created by concurrent request
+                            if (!tmpCgiFile.exists()) {
+                                try {
+                                    Files.copy(is, tmpCgiFile.toPath());
+                                } catch (IOException ioe) {
+                                    log.warn(sm.getString("cgiServlet.expandFail",
+                                            cgiScript.getURL(),
+                                            tmpCgiFile.getAbsolutePath()), ioe);
+                                    if (tmpCgiFile.exists()) {
+                                        if (!tmpCgiFile.delete()) {
+                                            log.warn(sm.getString("cgiServlet.expandDeleteFail",
+                                                    tmpCgiFile.getAbsolutePath()));
+                                        }
+                                    }
+                                    return new String[] { null, null, null, null };
+                                }
+                                if (log.isDebugEnabled()) {
+                                    log.debug(sm.getString("cgiServlet.expandOk",
+                                            cgiScript.getURL(),
+                                            tmpCgiFile.getAbsolutePath()));
+                                }
+                            }
+                        }
+                    } catch (IOException ioe) {
+                        log.warn(sm.getString("cgiServlet.expandCloseFail",
+                                cgiScript.getURL()), ioe);
+                    }
+                }
+                path = tmpCgiFile.getAbsolutePath();
+            }
+
+            name = cginame.substring(cginame.lastIndexOf('/') + 1);
 
             if (".".equals(contextPath)) {
                 scriptname = servletPath;
@@ -852,16 +938,9 @@ public final class CGIServlet extends HttpServlet {
             sPathInfoOrig = this.pathInfo;
             sPathInfoOrig = sPathInfoOrig == null ? "" : sPathInfoOrig;
 
-            if (webAppRootDir == null ) {
-                // The app has not been deployed in exploded form
-                webAppRootDir = tmpDir.toString();
-                expandCGIScript();
-            }
-
-            sCGINames = findCGI(sPathInfoOrig,
-                                webAppRootDir,
-                                contextPath,
+            sCGINames = findCGI(contextPath,
                                 servletPath,
+                                sPathInfoOrig,
                                 cgiPathPrefix);
 
             sCGIFullPath = sCGINames[0];
@@ -997,91 +1076,14 @@ public final class CGIServlet extends HttpServlet {
         }
 
         /**
-         * Extracts requested resource from web app archive to context work
-         * directory to enable CGI script to be executed.
+         * Retained for compatibility only. Scripts located in a web
+         * application archive are now extracted to the context work directory
+         * by {@link #findCGI(String, String, String, String)} once the
+         * requested script has been located via the web application's
+         * resources.
          */
         protected void expandCGIScript() {
-            StringBuilder srcPath = new StringBuilder();
-            StringBuilder destPath = new StringBuilder();
-            InputStream is = null;
-
-            // paths depend on mapping
-            if (cgiPathPrefix == null ) {
-                srcPath.append(pathInfo);
-                is = context.getResourceAsStream(srcPath.toString());
-                destPath.append(tmpDir);
-                destPath.append(pathInfo);
-            } else {
-                // essentially same search algorithm as findCGI()
-                srcPath.append(cgiPathPrefix);
-                StringTokenizer pathWalker =
-                        new StringTokenizer (pathInfo, "/");
-                // start with first element
-                while (pathWalker.hasMoreElements() && (is == null)) {
-                    srcPath.append("/");
-                    srcPath.append(pathWalker.nextElement());
-                    is = context.getResourceAsStream(srcPath.toString());
-                }
-                destPath.append(tmpDir);
-                destPath.append("/");
-                destPath.append(srcPath);
-            }
-
-            if (is == null) {
-                // didn't find anything, give up now
-                log.warn(sm.getString("cgiServlet.expandNotFound", srcPath));
-                return;
-            }
-
-            File f = new File(destPath.toString());
-            if (f.exists()) {
-                try {
-                    is.close();
-                } catch (IOException e) {
-                    log.warn(sm.getString("cgiServlet.expandCloseFail", srcPath), e);
-                }
-                // Don't need to expand if it already exists
-                return;
-            }
-
-            // create directories
-            File dir = f.getParentFile();
-            if (!dir.mkdirs() && !dir.isDirectory()) {
-                log.warn(sm.getString("cgiServlet.expandCreateDirFail", dir.getAbsolutePath()));
-                return;
-            }
-
-            try {
-                synchronized (expandFileLock) {
-                    // make sure file doesn't exist
-                    if (f.exists()) {
-                        return;
-                    }
-
-                    // create file
-                    if (!f.createNewFile()) {
-                        return;
-                    }
-
-                    try {
-                        Files.copy(is, f.toPath());
-                    } finally {
-                        is.close();
-                    }
-
-                    if (log.isDebugEnabled()) {
-                        log.debug(sm.getString("cgiServlet.expandOk", srcPath, destPath));
-                    }
-                }
-            } catch (IOException ioe) {
-                log.warn(sm.getString("cgiServlet.expandFail", srcPath, destPath), ioe);
-                // delete in case file is corrupted
-                if (f.exists()) {
-                    if (!f.delete()) {
-                        log.warn(sm.getString("cgiServlet.expandDeleteFail", f.getAbsolutePath()));
-                    }
-                }
-            }
+            // NO-OP
         }
 
 
